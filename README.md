@@ -35,15 +35,15 @@ cargo build --release
 - **Macro files**: save/load in `.tts` (bincode, small/fast) and `.json` (readable/debug) formats; versioned `MacroFile` wrapper, path-traversal protected
 - **Macro panel**: quick Save/Load in the Control tab + a dedicated Macros tab (name, duration, event count, date)
 - **Duration display**: `duration_us` computed on record, shown in the UI as `12.34s / 850ms / 400µs`
-- **Loop mode**: 1–9999 repeats or infinite loop (`0 = infinite`), 50ms gap between loops
-- **Playback speed**: 0.25x–4x multiplier applied to event delays and loop gaps (Control tab slider + Apply)
-- **Record filter**: capture keyboard-only or mouse-only (Control tab checkboxes, at least one stays on)
+- **Loop mode**: 1–9999 repeats or infinite loop (`0 = infinite`), 50ms gap between loops; `Apply Loop Setting` takes effect live, even during playback
+- **Playback speed**: 0.25x–4x multiplier applied to event delays and loop gaps (Control tab slider + Apply); takes effect immediately, even mid-playback
+- **Record filter**: capture keyboard-only or mouse-only (Control tab checkboxes, at least one stays on); mouse buttons and touchpad/tablet buttons are classified as mouse even though the kernel delivers them as `EV_KEY`
 - **Recent files**: last 8 macros in the Macros tab, one-click load (missing files shown greyed out)
-- **Global hotkeys**: system-wide shortcuts for record/play/stop (dedicated hotkey thread)
+- **Global hotkeys**: system-wide shortcuts for record/play/stop (dedicated hotkey thread); trigger key + chord-only modifiers are excluded from recordings (modifiers used for real input earlier are preserved)
 - **Config persistence**: hotkey configuration stored as JSON in `~/.config/pressplay/tinytask_config.json` (auto-migrated from `~/.config/linux-tinytask/` on first run after 0.2.0)
 - **Minimalist UI**: `eframe/egui`, always-on-top, 420x480, tabbed interface
 - **9 UI languages**: English, Türkçe, Deutsch, Français, Español, Português, Italiano, Nederlands, Polski — switchable in Settings, saved to config (more scripts need a custom font, see roadmap)
-- **Multi-threaded architecture**: Dispatcher + Recorder + Player + Sync + Hotkey + UI threads communicating over `crossbeam-channel`
+- **Multi-threaded architecture**: Dispatcher + Recorder + Player + Hotkey + UI threads communicating over `crossbeam-channel` (Recorder updates the Player copy directly on Stop/Load, no polling sync thread)
 
 ### Default Shortcuts
 | Action | Default |
@@ -62,19 +62,18 @@ Shortcuts can be changed in the Settings tab: click Change → press a single ke
 
 ```
 UI (egui) ──Command──▶ Dispatcher ──┬──▶ Recorder ──▶ /dev/input/event* (poll 1ms)
-                                    │         ↕ (Arc<Mutex<MacroRecording>>)
-                                    │     Sync thread (5ms poll, copies on Recording→Idle)
+                                    │         ↕ (Arc<Mutex<MacroRecording>>; Stop/Load anında Player kopyasına da yazılır)
                                     │         ↓
                                     └──▶ Player ──▶ /dev/uinput (VirtualDevice)
 Hotkey thread (/dev/input poll) ──Command──▶ Dispatcher
-Recorder/Player ──String──▶ UI (status_message)
+Recorder/Player ──String──▶ UI (status: son mesaj gösterilir; döngü mesajları non-blocking)
 ```
 
 ### File Structure
 ```
 pressplay/
 ├── src/
-│   ├── main.rs      # Config load/save (+ migration), dispatcher, sync/hotkey threads
+│   ├── main.rs      # Config load/save (+ migration), dispatcher, hotkey thread
 │   ├── models.rs    # MacroEvent, MacroRecording, AppState, KeyCombo, HotkeyConfig, Command
 │   ├── i18n.rs      # Built-in translations (9 languages) + completeness tests
 │   ├── recorder.rs  # /dev/input enumeration + poll + recording (all events except SYN)
@@ -169,11 +168,11 @@ sudo env "DISPLAY=$DISPLAY" "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" \
 
 1. Launch the app (window stays on top).
 2. **Control** tab → `● Record` (or `Ctrl+Alt+Shift+R`) → do your actions → `■ Stop`.
-3. Loop setting: check `Infinite loop` or pick `1–9999` → `Apply Loop Setting` (default is `1` if never applied).
+3. Loop setting: check `Infinite loop` or pick `1–9999` → `Apply Loop Setting` (default is `1` if never applied). Changes also apply to an ongoing playback (e.g. switching infinite → 3 stops after the current loop count reaches 3).
 4. `▶ Play` (or `Ctrl+Alt+Shift+P`) → to stop, press **either** `■ Stop` button while playing (or `Ctrl+Alt+Shift+S`). Stopping cuts emission instantly via a shared atomic flag, independent of channel latency.
 5. The status line and event counter (`Recorded events`) show the current state.
 
-Optional per session: tick `Keyboard`/`Mouse` in the Control tab to record only one device class; set `Speed` (0.25x–4x) + `Apply Speed` to replay faster/slower. Hotkey presses (e.g. the stop key) are automatically excluded from recordings.
+Optional per session: tick `Keyboard`/`Mouse` in the Control tab to record only one device class (mouse buttons/touch clicks count as mouse); set `Speed` (0.25x–4x) + `Apply Speed` to replay faster/slower — applies immediately, even during playback. Hotkey presses (e.g. the stop key) are automatically excluded from recordings. Save/Load are disabled while recording (data is still in the recorder's local buffer until Stop).
 
 ### Config File
 Path: `~/.config/pressplay/tinytask_config.json`
@@ -191,15 +190,15 @@ Key codes are Linux evdev codes (19=R, 25=P, 31=S, 1=Esc, 57=Space, 66=F8, … �
 - Use `💾 Save` / `📂 Load` in the Control tab or the Macros tab (`rfd` native dialog).
 - Format by extension: `.json` → human-readable JSON, `.tts` (or other) → `bincode` binary (small/fast).
 - File layout: `MacroFile { version: 1, name, created_at, duration_us, event_count, events }`. File IO happens in the recorder thread (UI never blocks); a loaded macro is instantly synced to the player copy.
-- Tests: `cargo test` (16 tests: roundtrips, filters, hotkey/chord logic, recent list, sleep accuracy, stop responsiveness, key tracking, i18n completeness).
+- Tests: `cargo test` (25 tests: roundtrips, record-filter button classification, hotkey/chord logic, chord-modifier buffer stripping, recent list, sleep accuracy, stop responsiveness, key tracking, live loop helpers, non-blocking loop status, i18n completeness).
 
 ## ⚠️ Known Limitations
 
 Honest list for the current code (details in `HANDOFF.md`):
 
-1. **No ABS (absolute) axis playback**: the recorder captures `ABS` events but the `player.rs` virtual device only exposes keys + `REL_X/Y/WHEEL/HWHEEL`. Graphics-tablet/touchscreen absolute positions can't be replayed.
-2. **Fragile sync thread**: detects the `Recording → Idle` transition by polling every 5ms; races possible on fast toggles or empty recordings.
-3. **Hotkey-filter edge case**: the trigger key and its chord modifiers are stripped from recordings, but a modifier held since *before* recording started can be stripped too if it completes a hotkey chord (rare; its release is still suppressed, so no stuck keys).
+1. **No ABS (absolute) axis playback**: the recorder captures `ABS` events but the `player.rs` virtual device only exposes keys + `REL_X/Y/WHEEL/HWHEEL`. Graphics-tablet/touchpad absolute positions can't be replayed (touchpads report ABS; a mouse-like pointer with REL axes works).
+2. **No device hot-plug rescan**: `/dev/input` devices are enumerated once at startup; a keyboard/mouse connected later requires restarting the app.
+3. **Background-thread errors are log-only**: if `/dev/input` or `/dev/uinput` access is missing, Recorder/Player exit and the UI buttons do nothing; check the terminal/logs (permissions are normally fixed by `install.sh`).
 
 ## 🛣️ Roadmap
 - [x] Macro save/load (JSON + bincode): file dialog + `SaveMacro/LoadMacro` implementation
@@ -222,7 +221,7 @@ Honest list for the current code (details in `HANDOFF.md`):
 1. **Stop**: record a 10s macro → play → stop at 2s. Expected: emission stops instantly, remaining events never play, state returns to Idle. (Manual: needs `/dev/input`+`uinput` access on a real machine.)
 2. **Timing**: play a 5s macro → total playback should be 5s ±50ms. Note: pre-first-event waiting is part of the recording by design.
 3. **Loop stop**: stop during infinite loop → no new loop starts, `Playback stopped` in log.
-4. **Save/Load**: record → save to file → restart app → load → play. Automated: `cargo test` (16 tests passing, small roundtrips).
+4. **Save/Load**: record → save to file → restart app → load → play. Automated: `cargo test` (25 tests passing, small roundtrips).
 5. **Large macro**: record ~10,000 events → save/load/play. Must be verified manually (unit tests only cover small samples).
 6. **Speed**: play the same macro at 1x and 2x → 2x run should take ~half the time (±10%).
 7. **Hotkey filter**: assign single-key `F8` as stop, record via UI button, press `F8` mid-recording → saved macro must not contain F8.

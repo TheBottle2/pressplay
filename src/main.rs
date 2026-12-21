@@ -66,7 +66,7 @@ fn main() {
     let recording_for_player: Arc<Mutex<Vec<MacroEvent>>> = Arc::new(Mutex::new(Vec::new()));
     // UI <-> Player arası paylaşılan acil-stop bayrağı (kanaldan bağımsız)
     let stop_flag = Arc::new(AtomicBool::new(false));
-    // Kapanış bayrağı: sync + hotkey thread'leri bunu yoklar
+    // Kapanış bayrağı: hotkey thread'i bunu yoklar
     let shutdown = Arc::new(AtomicBool::new(false));
     // Klavye/fare kayıt filtresi (recorder'la paylaşılır)
     let record_filter = Arc::new(Mutex::new(RecordFilter::default()));
@@ -156,28 +156,8 @@ fn main() {
         player.run();
     });
 
-    // Recording -> Player senkronizasyon (doğrudan, gecikmesiz)
-    let sync_state = state.clone();
-    let sync_recording = recording.clone();
-    let sync_player_events = recording_for_player.clone();
-    let sync_shutdown = shutdown.clone();
-    let sync_handle = std::thread::spawn(move || {
-        let mut last_state = AppState::Idle;
-        while !sync_shutdown.load(Ordering::Relaxed) {
-            let current_state = *sync_state.lock().unwrap();
-
-            if last_state == AppState::Recording && current_state == AppState::Idle {
-                let rec = sync_recording.lock().unwrap();
-                let mut player_events = sync_player_events.lock().unwrap();
-                *player_events = rec.events.clone();
-                info!("{} events synced to player", player_events.len());
-            }
-
-            last_state = current_state;
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        info!("Sync thread stopped");
-    });
+    // Not: Recorder, StopRecording'de player kopyasını doğrudan günceller.
+    // Eski 5ms'lik Sync thread kaldırıldı (Recording→Idle yarışı giderildi).
 
     // Hotkey thread (stop hotkey'i bayrağı da set eder: kanal gecikmesiz acil stop)
     let cmd_tx_hotkey = cmd_tx.clone();
@@ -205,7 +185,6 @@ fn main() {
     info!("Shutting down...");
     shutdown.store(true, Ordering::Relaxed);
     hotkey_handle.join().ok();
-    sync_handle.join().ok();
     // cmd_tx (UI/hotkey klonları) artık düşmüş olmalı -> dispatcher kanalı kapanır
     drop(cmd_tx);
     dispatcher_handle.join().ok();

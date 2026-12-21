@@ -130,8 +130,12 @@ impl Recorder {
                         recording_active = true;
                         start_time = SystemTime::now();
                         local_buffer.clear();
-                        pressed.clear();
-                        suppressed.clear();
+                        // pressed: fiziksel olarak basılı tuşlar (hotkey chord'u dahil)
+                        // kayıt boyunca takip edilmeye devam etmeli. suppressed da
+                        // temizlenmez; aksi halde kaydı başlatan hotkey'in release'leri
+                        // (key-up) kaydın başına sızar. Sadece artık basılı olmayan
+                        // bayat kayıtları at.
+                        suppressed.retain(|k| pressed.contains(k));
                         *self.state.lock().unwrap() = AppState::Recording;
                         self.event_tx.send("Recording started".to_string()).ok();
                         info!("Recording started");
@@ -146,6 +150,10 @@ impl Recorder {
                                 .last()
                                 .map(|e| e.timestamp_us)
                                 .unwrap_or(0);
+                            // Player kopyasını anında güncelle (eski 5ms sync thread
+                            // yarışı: Stop'tan hemen sonra Play eski/boş makro oynatabiliyordu).
+                            let mut pe = self.player_events.lock().unwrap();
+                            *pe = rec.events.clone();
                             (rec.events.len(), rec.duration_us)
                         };
                         *self.state.lock().unwrap() = AppState::Idle;
@@ -162,60 +170,75 @@ impl Recorder {
                         );
                     }
                     Command::SaveMacro(path) => {
-                        let result = {
-                            let rec = self.recording.lock().unwrap();
-                            if rec.events.is_empty() {
-                                Err("No events to record!".to_string())
-                            } else {
-                                rec.save_to_file(&path)
-                            }
-                        };
-                        match result {
-                            Ok(()) => {
-                                self.note_recent(&path);
-                                self.event_tx
-                                    .send(format!("Macro saved: {}", path))
-                                    .ok();
-                                info!("Macro saved: {}", path);
-                            }
-                            Err(e) => {
-                                self.event_tx.send(format!("Save failed: {}", e)).ok();
-                                error!("Macro save error: {}", e);
+                        // Kayıt sürerken recording.events henüz güncel değil
+                        // (veriler local_buffer'da); eski/boş makroyu kaydetmeyi engelle.
+                        if recording_active {
+                            self.event_tx
+                                .send("Save failed: stop recording first".to_string())
+                                .ok();
+                            error!("Macro save error: recording still active");
+                        } else {
+                            let result = {
+                                let rec = self.recording.lock().unwrap();
+                                if rec.events.is_empty() {
+                                    Err("No events to record!".to_string())
+                                } else {
+                                    rec.save_to_file(&path)
+                                }
+                            };
+                            match result {
+                                Ok(()) => {
+                                    self.note_recent(&path);
+                                    self.event_tx
+                                        .send(format!("Macro saved: {}", path))
+                                        .ok();
+                                    info!("Macro saved: {}", path);
+                                }
+                                Err(e) => {
+                                    self.event_tx.send(format!("Save failed: {}", e)).ok();
+                                    error!("Macro save error: {}", e);
+                                }
                             }
                         }
                     }
                     Command::LoadMacro(path) => {
-                        match MacroRecording::load_from_file(&path) {
-                            Ok(loaded) => {
-                                let (count, duration_us, name) = (
-                                    loaded.events.len(),
-                                    loaded.duration_us,
-                                    loaded.name.clone(),
-                                );
-                                {
-                                    let mut rec = self.recording.lock().unwrap();
-                                    *rec = loaded;
+                        // Kayıt sürerken yükleme yapılırsa Stop'ta local_buffer yüklenen
+                        // makroyu ezerdi; kayıt bitmeden yüklemeyi reddet.
+                        if recording_active {
+                            self.event_tx
+                                .send("Load failed: stop recording first".to_string())
+                                .ok();
+                            error!("Macro load error: recording still active");
+                        } else {
+                            match MacroRecording::load_from_file(&path) {
+                                Ok(loaded) => {
+                                    let (count, duration_us, name) = (
+                                        loaded.events.len(),
+                                        loaded.duration_us,
+                                        loaded.name.clone(),
+                                    );
+                                    {
+                                        let mut rec = self.recording.lock().unwrap();
+                                        *rec = loaded;
+                                        // Player kopyasını da hemen güncelle (anında)
+                                        let mut pe = self.player_events.lock().unwrap();
+                                        *pe = rec.events.clone();
+                                    }
+                                    self.note_recent(&path);
+                                    self.event_tx
+                                        .send(format!(
+                                            "Macro loaded: {} ({} events, {})",
+                                            name,
+                                            count,
+                                            MacroRecording::format_duration(duration_us)
+                                        ))
+                                        .ok();
+                                    info!("Macro loaded: {} ({} events)", path, count);
                                 }
-                                // Player kopyasını da hemen güncelle (sync thread beklemeden)
-                                {
-                                    let rec = self.recording.lock().unwrap();
-                                    let mut pe = self.player_events.lock().unwrap();
-                                    *pe = rec.events.clone();
+                                Err(e) => {
+                                    self.event_tx.send(format!("Load failed: {}", e)).ok();
+                                    error!("Macro load error: {}", e);
                                 }
-                                self.note_recent(&path);
-                                self.event_tx
-                                    .send(format!(
-                                        "Macro loaded: {} ({} events, {})",
-                                        name,
-                                        count,
-                                        MacroRecording::format_duration(duration_us)
-                                    ))
-                                    .ok();
-                                info!("Macro loaded: {} ({} events)", path, count);
-                            }
-                            Err(e) => {
-                                self.event_tx.send(format!("Load failed: {}", e)).ok();
-                                error!("Macro load error: {}", e);
                             }
                         }
                     }
@@ -287,14 +310,38 @@ impl Recorder {
                                                         HotkeyAction::Play => &cfg.play,
                                                         HotkeyAction::Stop => &cfg.stop,
                                                     };
-                                                    suppressed.insert(code);
                                                     let mods = chord_modifier_codes(combo);
-                                                    for m in &mods {
-                                                        suppressed.insert(*m);
+                                                    // Tetik tuşu her zaman baskılanır.
+                                                    suppressed.insert(code);
+                                                    if recording_active {
+                                                        let trigger_ts_us = MacroEvent::from_evdev(
+                                                            &event, start_time,
+                                                        )
+                                                        .timestamp_us;
+                                                        // Chord'a ait modifier basışlarını
+                                                        // buffer'dan çıkar. Sadece çıkarılan
+                                                        // (veya kayıtta hiç olmayan)
+                                                        // modifier'ların release'lerini baskıla;
+                                                        // gerçekten kullanılmış modifier'lar
+                                                        // kayıtta kalır ve release'i de yazılır.
+                                                        let to_suppress =
+                                                            strip_chord_modifier_presses(
+                                                                &mut local_buffer,
+                                                                &mods,
+                                                                trigger_ts_us,
+                                                            );
+                                                        for m in &mods {
+                                                            if to_suppress.contains(m) {
+                                                                suppressed.insert(*m);
+                                                            } else {
+                                                                suppressed.remove(m);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        // Kayıt yokken (ör. kaydı başlatan
+                                                        // hotkey): release'ler kayda girmesin.
+                                                        suppressed.extend(mods);
                                                     }
-                                                    // Chord basışları tetikten önce buffer'a
-                                                    // girmiştir; geriye dönük temizle.
-                                                    strip_unmatched_presses(&mut local_buffer, &mods);
                                                 }
                                             } else if value == 0 {
                                                 pressed.remove(&code);
@@ -311,10 +358,11 @@ impl Recorder {
                                             {
                                                 continue;
                                             }
-                                            // Klavye/fare filtresi
+                                            // Klavye/fare filtresi (fare tuşları EV_KEY gelir)
                                             if !record_filter_allows(
                                                 &self.filter.lock().unwrap(),
                                                 etype.0,
+                                                code,
                                             ) {
                                                 continue;
                                             }
@@ -337,20 +385,182 @@ impl Recorder {
     }
 }
 
-/// Chord modifier'larının karşılığı gelmemiş basışlarını buffer sonundan temizler.
+/// Bu pencereden daha eski, hâlâ basılı bir modifier "chord için basılmış"
+/// sayılmaz; gerçek kullanım (ör. uzun süre Ctrl basılı tutma) olarak korunur.
+const CHORD_STRIP_WINDOW_US: u64 = 1_000_000;
+
+/// Hotkey chord'una ait modifier basışlarını buffer'dan çıkarır ve release'i
+/// baskılanması gereken modifier kodlarını döndürür.
 ///
-/// Kullanıcı Ctrl+Alt+Shift basılı tutup tetik tuşuna bastığında modifier basışları
-/// zaten buffer'a girmiştir. Tetik anında sondan başa taranır, chord'a ait
-/// basışlar (value==1) çıkarılır; başka bir event'te durulur. Not: kayıt başından
-/// beri basılı tutulan meşru bir modifier da bu aralığa denk gelirse silinebilir
-/// (kenar durumu; bırakılışı zaten baskılandığı için takılı tuş oluşmaz).
-fn strip_unmatched_presses(buffer: &mut Vec<MacroEvent>, mods: &[u16]) {
+/// Her modifier için buffer'da hâlâ basılı olan (eşleşen release'i gelmemiş)
+/// son basış aranır:
+/// - Basış yoksa (kayıttan önce basılmış): release baskılanır.
+/// - Basış `CHORD_STRIP_WINDOW_US`'ten eskiyse veya sonrasında chord dışı bir
+///   tuş olayı (ör. Ctrl+C) varsa: modifier gerçekten kullanılmıştır; basış
+///   kayıtta kalır, release'i de kayda girer (baskılanmaz).
+/// - Aksi halde basış (ve varsa repeat'leri) silinir, release baskılanır.
+///
+/// Böylece modifier'lar ile tetik tuşu arasına fare hareketi girse bile chord
+/// basışları kayda sızmaz; önceden başka bir işlem için kullanılan modifier
+/// bozulmaz.
+fn strip_chord_modifier_presses(
+    buffer: &mut Vec<MacroEvent>,
+    mods: &[u16],
+    trigger_ts_us: u64,
+) -> Vec<u16> {
     use crate::models::EV_KEY;
-    while let Some(last) = buffer.last() {
-        if last.event_type == EV_KEY && last.value == 1 && mods.contains(&last.code) {
-            buffer.pop();
-        } else {
-            break;
+    if mods.is_empty() || buffer.is_empty() {
+        return mods.to_vec();
+    }
+
+    let chord_set: HashSet<u16> = mods.iter().copied().collect();
+    let mut remove_indices: Vec<usize> = Vec::new();
+    let mut suppress: Vec<u16> = Vec::new();
+
+    for &m in mods {
+        // Bu modifier'ın buffer'daki aktif (release'i gelmemiş) basışı.
+        let mut active_idx: Option<usize> = None;
+        for i in (0..buffer.len()).rev() {
+            let e = &buffer[i];
+            if e.event_type == EV_KEY && e.code == m && (e.value == 0 || e.value == 1) {
+                if e.value == 1 {
+                    active_idx = Some(i);
+                }
+                break;
+            }
         }
+
+        let Some(idx) = active_idx else {
+            // Kayıtta basışı yok (kayıttan önce basılmış): release'i yazma.
+            suppress.push(m);
+            continue;
+        };
+
+        let age = trigger_ts_us.saturating_sub(buffer[idx].timestamp_us);
+        let used_legitimately = age > CHORD_STRIP_WINDOW_US
+            || buffer[idx + 1..].iter().any(|e| {
+                e.event_type == EV_KEY && !chord_set.contains(&e.code)
+            });
+        if used_legitimately {
+            // Basış kayıtta kalır; release'i de kayda girmeli.
+            continue;
+        }
+
+        remove_indices.push(idx);
+        for (j, e) in buffer.iter().enumerate().skip(idx + 1) {
+            if e.event_type == EV_KEY && e.code == m && e.value == 2 {
+                remove_indices.push(j);
+            }
+        }
+        suppress.push(m);
+    }
+
+    remove_indices.sort_unstable();
+    remove_indices.dedup();
+    for idx in remove_indices.into_iter().rev() {
+        buffer.remove(idx);
+    }
+    suppress
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{EV_KEY, EV_REL};
+
+    fn key(ts: u64, code: u16, value: i32) -> MacroEvent {
+        MacroEvent { timestamp_us: ts, event_type: EV_KEY, code, value }
+    }
+
+    fn rel(ts: u64, code: u16, value: i32) -> MacroEvent {
+        MacroEvent { timestamp_us: ts, event_type: EV_REL, code, value }
+    }
+
+    #[test]
+    fn strips_contiguous_chord_modifiers() {
+        let mut buf = vec![key(10, 29, 1), key(20, 56, 1), key(30, 42, 1)];
+        let sup = strip_chord_modifier_presses(&mut buf, &[29, 56, 42], 100);
+        assert!(buf.is_empty());
+        assert_eq!(sup, vec![29, 56, 42]);
+    }
+
+    #[test]
+    fn strips_chord_modifiers_even_with_mouse_motion_between() {
+        // Modifier'lar ile tetik tuşu arasına fare hareketi girmiş.
+        let mut buf = vec![
+            key(10, 29, 1),
+            key(20, 56, 1),
+            key(30, 42, 1),
+            rel(40, 0, 5),
+            rel(50, 1, -3),
+        ];
+        let sup = strip_chord_modifier_presses(&mut buf, &[29, 56, 42], 200);
+        assert_eq!(buf, vec![rel(40, 0, 5), rel(50, 1, -3)]);
+        assert_eq!(sup, vec![29, 56, 42]);
+    }
+
+    #[test]
+    fn keeps_modifier_used_for_earlier_key() {
+        // Ctrl+C kaydedildikten sonra Ctrl hâlâ basılıyken Alt+Shift+Stop:
+        // Ctrl korunur (ve release'i baskılanmaz), Alt/Shift chord'a ait → silinir.
+        let mut buf = vec![
+            key(10, 29, 1),  // Ctrl down
+            key(20, 46, 1),  // C down
+            key(30, 46, 0),  // C up
+            key(40, 56, 1),  // Alt down
+            key(50, 42, 1),  // Shift down
+            rel(60, 0, 4),
+        ];
+        let sup = strip_chord_modifier_presses(&mut buf, &[29, 56, 42], 100);
+        assert_eq!(
+            buf,
+            vec![key(10, 29, 1), key(20, 46, 1), key(30, 46, 0), rel(60, 0, 4)]
+        );
+        assert_eq!(sup, vec![56, 42]);
+    }
+
+    #[test]
+    fn modifier_held_before_recording_is_suppressed_not_added() {
+        // Kayıttan önce basılmış modifier'ın buffer'da basışı yoktur;
+        // release'i kayda girmemeli ama buffer'a da dokunulmaz.
+        let mut buf = vec![rel(10, 0, 2)];
+        let sup = strip_chord_modifier_presses(&mut buf, &[29, 56], 100);
+        assert_eq!(buf, vec![rel(10, 0, 2)]);
+        assert_eq!(sup, vec![29, 56]);
+    }
+
+    #[test]
+    fn old_held_modifier_is_not_stripped() {
+        // 1 saniyeden eski basış gerçek kullanım sayılır; basış ve release korunur.
+        let mut buf = vec![key(1_000, 29, 1), rel(5_000, 0, 1)];
+        let sup = strip_chord_modifier_presses(&mut buf, &[29], 2_000_000);
+        assert_eq!(buf, vec![key(1_000, 29, 1), rel(5_000, 0, 1)]);
+        assert!(sup.is_empty());
+    }
+
+    #[test]
+    fn repress_after_normal_use_is_stripped() {
+        // Ctrl+C, Ctrl bırak, sonra chord için Ctrl+Alt: ikinci Ctrl basışı silinir.
+        let mut buf = vec![
+            key(10, 29, 1),  // Ctrl down (normal kullanım)
+            key(20, 46, 1),  // C down
+            key(30, 46, 0),  // C up
+            key(40, 29, 0),  // Ctrl up
+            key(50, 56, 1),  // Alt down (chord)
+            key(60, 29, 1),  // Ctrl down (chord)
+            rel(70, 0, 1),
+        ];
+        let sup = strip_chord_modifier_presses(&mut buf, &[29, 56], 100);
+        assert_eq!(
+            buf,
+            vec![
+                key(10, 29, 1),
+                key(20, 46, 1),
+                key(30, 46, 0),
+                key(40, 29, 0),
+                rel(70, 0, 1)
+            ]
+        );
+        assert_eq!(sup, vec![29, 56]);
     }
 }

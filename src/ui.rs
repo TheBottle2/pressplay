@@ -74,7 +74,10 @@ impl TinyTaskApp {
     }
 
     fn update_status(&mut self) {
-        if let Ok(msg) = self.event_rx.try_recv() {
+        // Kanalda biriken tüm mesajları boşalt, en sonuncusunu göster.
+        // (Eskiden frame başına tek mesaj okunuyordu; döngü mesajları birikip
+        // Player'ı bloklayabiliyor ve durum satırı geride kalıyordu.)
+        while let Ok(msg) = self.event_rx.try_recv() {
             self.status_message = msg;
         }
 
@@ -110,7 +113,7 @@ impl eframe::App for TinyTaskApp {
 
             match self.current_tab {
                 0 => self.show_control_tab(ui, current_state),
-                1 => self.show_macros_tab(ui),
+                1 => self.show_macros_tab(ui, current_state),
                 2 => self.show_settings_tab(ui),
                 3 => self.show_about_tab(ui),
                 _ => {}
@@ -249,8 +252,14 @@ impl TinyTaskApp {
 
         ui.label(self.tr("file_row"));
         let (save_quick, load_quick) = (self.tr("save_quick"), self.tr("load_quick"));
+        // Kayıt sürerken veriler local_buffer'da; Save/Load yanlış/boş veriyle
+        // çalışmasın diye dosya işlemleri kayıt sırasında kapalı.
+        let file_ops_enabled = current_state != AppState::Recording;
         ui.horizontal(|ui| {
-            if ui.button(save_quick).clicked() {
+            if ui
+                .add_enabled(file_ops_enabled, egui::Button::new(save_quick))
+                .clicked()
+            {
                 let name = self.recording.lock().unwrap().name.clone();
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PressPlay Macro", &["tts"])
@@ -263,7 +272,10 @@ impl TinyTaskApp {
                         .ok();
                 }
             }
-            if ui.button(load_quick).clicked() {
+            if ui
+                .add_enabled(file_ops_enabled, egui::Button::new(load_quick))
+                .clicked()
+            {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PressPlay Macro", &["tts", "json"])
                     .pick_file()
@@ -309,7 +321,7 @@ impl TinyTaskApp {
         );
     }
 
-    fn show_macros_tab(&mut self, ui: &mut egui::Ui) {
+    fn show_macros_tab(&mut self, ui: &mut egui::Ui, current_state: AppState) {
         ui.heading(self.tr("macros_heading"));
         ui.add_space(5.0);
 
@@ -334,9 +346,14 @@ impl TinyTaskApp {
         ui.add_space(10.0);
         ui.separator();
 
+        // Kayıt sürerken dosya işlemleri kapalı (veriler henüz local_buffer'da).
+        let file_ops_enabled = current_state != AppState::Recording;
         let (macros_save, macros_load) = (self.tr("macros_save"), self.tr("macros_load"));
         ui.horizontal(|ui| {
-            if ui.button(macros_save).clicked() {
+            if ui
+                .add_enabled(file_ops_enabled, egui::Button::new(macros_save))
+                .clicked()
+            {
                 // Native dialog; UI thread'de açılır, IO recorder thread'de yapılır.
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PressPlay Macro", &["tts"])
@@ -348,7 +365,10 @@ impl TinyTaskApp {
                     self.cmd_tx.send(Command::SaveMacro(p)).ok();
                 }
             }
-            if ui.button(macros_load).clicked() {
+            if ui
+                .add_enabled(file_ops_enabled, egui::Button::new(macros_load))
+                .clicked()
+            {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PressPlay Macro", &["tts", "json"])
                     .pick_file()
@@ -386,7 +406,8 @@ impl TinyTaskApp {
                     } else {
                         format!("{} {}", file_name, missing)
                     };
-                    if ui.add_enabled(exists, egui::Button::new(label)).clicked() {
+                    let enabled = exists && file_ops_enabled;
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                         self.cmd_tx.send(Command::LoadMacro(path.clone())).ok();
                     }
                 }

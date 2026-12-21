@@ -58,6 +58,17 @@ impl Player {
         ((delay_us as f64) / (s as f64)).round() as u64
     }
 
+    /// Döngü devam etmeli mi? `loop_count == 0` sonsuz demektir.
+    pub fn should_continue_loop(loop_count: u32, current_loop: u32) -> bool {
+        loop_count == 0 || current_loop < loop_count
+    }
+
+    /// Yüksek frekanslı durum mesajları (her döngüde "Loop n/N") UI kanalı
+    /// dolduğunda oynatmayı bloklamamalı; kuyruk doluysa mesaj düşer.
+    fn try_send_status(event_tx: &Sender<String>, msg: String) -> bool {
+        event_tx.try_send(msg).is_ok()
+    }
+
     fn create_virtual_device() -> std::io::Result<VirtualDevice> {
         let mut keys = AttributeSet::<Key>::new();
         for key_code in 0..768u16 {
@@ -268,17 +279,22 @@ impl Player {
                     continue;
                 }
 
-                let loop_count = *self.loop_count.lock().unwrap();
-                let speed = *self.speed.lock().unwrap();
-                let mut current_loop = 0;
+                let mut current_loop: u32 = 0;
                 let playback_start = Instant::now();
                 let mut emergency_stop = false;
                 // Bu oynatmada basılı duruma geçen tuşlar (stop/finish'te bırakılacak)
                 let mut held: HashSet<u16> = HashSet::new();
 
-                while !stop_flag.load(Ordering::Relaxed)
-                    && (loop_count == 0 || current_loop < loop_count)
-                {
+                // loop_count ve speed her döngüde/event'te paylaşılan mutex'ten
+                // okunur; UI oynatma sırasında Apply edince anında etkili olur.
+                loop {
+                    let loop_count = *self.loop_count.lock().unwrap();
+                    if stop_flag.load(Ordering::Relaxed)
+                        || !Self::should_continue_loop(loop_count, current_loop)
+                    {
+                        break;
+                    }
+
                     let mut last_timestamp_us: u64 = 0;
 
                     for event in &events {
@@ -299,6 +315,7 @@ impl Player {
                             break;
                         }
 
+                        let speed = *self.speed.lock().unwrap();
                         let delay_us = event.timestamp_us.saturating_sub(last_timestamp_us);
                         let delay_us = Self::scaled_delay_us(delay_us, speed);
                         if delay_us > 0 {
@@ -337,28 +354,36 @@ impl Player {
 
                     current_loop += 1;
 
-                    if loop_count == 0 {
-                        self.event_tx
-                            .send(format!("Loop {} (infinite)", current_loop))
-                            .ok();
-                    } else {
-                        self.event_tx
-                            .send(format!("Loop {}/{}", current_loop, loop_count))
-                            .ok();
-                    }
+                    // Döngü ilerleme mesajı yüksek frekanslı: try_send ile gönder,
+                    // UI kanalı doluysa oynatmayı bloklama (mesaj düşebilir).
+                    let msg = {
+                        let lc = *self.loop_count.lock().unwrap();
+                        if lc == 0 {
+                            format!("Loop {} (infinite)", current_loop)
+                        } else {
+                            format!("Loop {}/{}", current_loop, lc)
+                        }
+                    };
+                    Self::try_send_status(&self.event_tx, msg);
 
-                    // Döngü arası bekleme de kesilebilir olmalı + hıza ölçeklenir
-                    let gap_ms = Self::scaled_delay_us(50_000, speed) / 1000;
-                    if !stop_flag.load(Ordering::Relaxed)
-                        && (loop_count == 0 || current_loop < loop_count)
-                        && gap_ms > 0
-                        && !Self::precise_sleep_interruptible(
-                            Duration::from_millis(gap_ms),
-                            &stop_flag,
-                        )
-                    {
-                        emergency_stop = true;
-                        break;
+                    // Döngü arası bekleme: kesilebilir + hıza göre ölçekli (µs hassasiyet).
+                    // loop_count/speed tekrar okunur; oynatma sırasındaki değişiklik
+                    // (ör. infinite → 3) bir sonraki adımda anında geçerli olur.
+                    if !stop_flag.load(Ordering::Relaxed) {
+                        let loop_count_now = *self.loop_count.lock().unwrap();
+                        if Self::should_continue_loop(loop_count_now, current_loop) {
+                            let speed_now = *self.speed.lock().unwrap();
+                            let gap_us = Self::scaled_delay_us(50_000, speed_now);
+                            if gap_us > 0
+                                && !Self::precise_sleep_interruptible(
+                                    Duration::from_micros(gap_us),
+                                    &stop_flag,
+                                )
+                            {
+                                emergency_stop = true;
+                                break;
+                            }
+                        }
                     }
                 }
 
@@ -456,5 +481,28 @@ mod tests {
         assert_eq!(Player::scaled_delay_us(100_000, 0.0), 400_000);
         assert_eq!(Player::scaled_delay_us(100_000, f32::NAN), 100_000);
         assert_eq!(Player::scaled_delay_us(0, 4.0), 0);
+    }
+
+    #[test]
+    fn loop_continuation_handles_finite_and_infinite() {
+        // 0 = sonsuz
+        assert!(Player::should_continue_loop(0, 0));
+        assert!(Player::should_continue_loop(0, 12_345));
+        // Sonlu: current_loop < loop_count iken devam, eşit/geçince dur
+        assert!(Player::should_continue_loop(3, 0));
+        assert!(Player::should_continue_loop(3, 2));
+        assert!(!Player::should_continue_loop(3, 3));
+        assert!(!Player::should_continue_loop(3, 4));
+        assert!(!Player::should_continue_loop(1, 1));
+    }
+
+    #[test]
+    fn loop_status_try_send_never_blocks_when_queue_full() {
+        let (tx, rx) = crossbeam_channel::bounded::<String>(1);
+        assert!(Player::try_send_status(&tx, "Loop 1/2".to_string()));
+        // Kanal dolu: ikinci mesaj bloklamadan düşmeli.
+        assert!(!Player::try_send_status(&tx, "Loop 2/2".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), "Loop 1/2");
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -2,7 +2,7 @@ use evdev::{EventType, InputEvent};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacroEvent {
     pub timestamp_us: u64,
     pub event_type: u16,
@@ -231,14 +231,43 @@ mod tests {
     #[test]
     fn record_filter_allows_types() {
         let all = RecordFilter::default();
-        assert!(record_filter_allows(&all, EV_KEY));
-        assert!(record_filter_allows(&all, EV_REL));
-        assert!(record_filter_allows(&all, EV_ABS));
+        assert!(record_filter_allows(&all, EV_KEY, 30)); // KEY_A
+        assert!(record_filter_allows(&all, EV_KEY, 272)); // BTN_LEFT
+        assert!(record_filter_allows(&all, EV_REL, 0));
+        assert!(record_filter_allows(&all, EV_ABS, 0));
         let no_mouse = RecordFilter { keyboard: true, mouse: false };
-        assert!(record_filter_allows(&no_mouse, EV_KEY));
-        assert!(!record_filter_allows(&no_mouse, EV_REL));
-        assert!(!record_filter_allows(&no_mouse, EV_ABS));
-        assert!(record_filter_allows(&no_mouse, 4)); // bilinmeyen tipler geçer
+        assert!(record_filter_allows(&no_mouse, EV_KEY, 30));
+        assert!(!record_filter_allows(&no_mouse, EV_REL, 0));
+        assert!(!record_filter_allows(&no_mouse, EV_ABS, 0));
+        assert!(record_filter_allows(&no_mouse, 4, 4)); // bilinmeyen tipler geçer
+    }
+
+    #[test]
+    fn record_filter_classifies_mouse_buttons_as_mouse() {
+        // Linux'ta fare tuşları (BTN_LEFT..BTN_TASK) ve dokunmatik/tablet
+        // tuşları EV_KEY olarak gelir; event tipi tek başına klavye demek değil.
+        let kb_only = RecordFilter { keyboard: true, mouse: false };
+        let mouse_only = RecordFilter { keyboard: false, mouse: true };
+
+        // Klavye tuşu
+        assert!(record_filter_allows(&kb_only, EV_KEY, 30)); // KEY_A
+        assert!(!record_filter_allows(&mouse_only, EV_KEY, 30));
+
+        // Fare tuşları (BTN_LEFT 272, BTN_RIGHT 273, BTN_MIDDLE 274, BTN_TASK 279)
+        for code in [272u16, 273, 274, 279] {
+            assert!(!record_filter_allows(&kb_only, EV_KEY, code), "code {code}");
+            assert!(record_filter_allows(&mouse_only, EV_KEY, code), "code {code}");
+        }
+
+        // Dokunmatik yüzey / tablet tuşları (BTN_TOOL_FINGER 325, BTN_TOUCH 330)
+        for code in [0x145u16, 0x14a] {
+            assert!(!record_filter_allows(&kb_only, EV_KEY, code), "code {code}");
+            assert!(record_filter_allows(&mouse_only, EV_KEY, code), "code {code}");
+        }
+
+        // Hareket eksenleri fare sınıfı
+        assert!(!record_filter_allows(&kb_only, EV_REL, 0));
+        assert!(record_filter_allows(&mouse_only, EV_REL, 0));
     }
 
     #[test]
@@ -459,9 +488,20 @@ pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
 
-/// Does this event type pass the record filter? Unknown types always pass.
-pub fn record_filter_allows(filter: &RecordFilter, event_type: u16) -> bool {
+/// Linux'ta `BTN_*` kodları (BTN_MISC 0x100..=0x10f, fare tuşları
+/// 0x110..=0x117, joystick/gamepad 0x120..=0x13e, dokunmatik/tablet
+/// 0x140..=0x15f, trigger-happy 0x2c0..=0x2e7) `EV_KEY` tipiyle gelir ama
+/// klavye tuşu değildir.
+pub fn is_pointer_button_code(code: u16) -> bool {
+    (0x100..=0x15f).contains(&code) || (0x2c0..=0x2e7).contains(&code)
+}
+
+/// Does this event pass the record filter? Mouse buttons arrive as EV_KEY, so
+/// EV_KEY needs the code to separate keyboard keys from mouse/pointer buttons.
+/// Unknown types always pass.
+pub fn record_filter_allows(filter: &RecordFilter, event_type: u16, code: u16) -> bool {
     match event_type {
+        EV_KEY if is_pointer_button_code(code) => filter.mouse,
         EV_KEY => filter.keyboard,
         EV_REL | EV_ABS => filter.mouse,
         _ => true,
